@@ -35,13 +35,12 @@ class ReportAnalyzer:
         self.analysis_result = {}
         self.drug_info = {}
         
-    def generate_report_id(self, drug_name: str, report_type: str) -> str:
+    def generate_report_id(self, drug_name: str, report_type: str, file_path: str = "") -> str:
         """生成唯一报告ID"""
         date_str = datetime.now().strftime("%Y%m%d")
-        # 使用药品名+报告类型+日期生成短哈希
-        hash_input = f"{drug_name}_{report_type}_{date_str}"
-        short_hash = hashlib.md5(hash_input.encode()).hexdigest()[:4]
-        return f"RPT_{date_str}_{short_hash}"
+        # 加入文件名哈希确保唯一性
+        filename_hash = hashlib.md5(Path(file_path).stem.encode()).hexdigest()[:4] if file_path else date_str
+        return f"RPT_{date_str}_{filename_hash}"
     
     def extract_text_from_pdf(self, file_path: str) -> Tuple[str, Dict]:
         """从PDF提取文本"""
@@ -177,32 +176,62 @@ class ReportAnalyzer:
         
         return {"drug_name": "", "source": "目录结构"}
     
+    # 报告类型关键词映射
+    REPORT_TYPE_KEYWORDS = {
+        "药物经济学评价": "药物经济学报告",
+        "药物经济学": "药物经济学报告",
+        "统计报告": "统计报告",
+        "统计分析": "统计报告",
+        "真实世界": "真实世界研究",
+        "临床研究": "临床研究",
+        "临床试验": "临床试验",
+        "临床I期": "临床I期报告",
+        "临床II期": "临床II期报告",
+        "临床III期": "临床III期报告",
+        "临床总结": "临床总结报告",
+        "总结评估报告": "总结评估报告",
+        "药学研究": "药学研究报告",
+        "稳定性研究": "稳定性研究报告",
+        "方法学验证": "方法学验证报告",
+        "GMP": "GMP检查报告",
+        "偏差调查": "偏差调查报告",
+        "CAPA": "CAPA报告",
+    }
+    
     def extract_drug_from_filename(self, filename: str) -> Dict:
         """方式2：从文件名提取药品名称"""
         name_without_ext = Path(filename).stem
         
-        # 尝试匹配常见报告类型模式
-        patterns = [
-            r'^(.+?)_(临床|统计|药学|GMP|偏差|CAPA|真实世界|药物经济学|研究|试验|分析|报告|总结)',
-            r'^(.+?)_',
-        ]
-        
-        drug_name = ""
+        # 先识别报告类型
         report_type = "未知"
-        
-        for pattern in patterns:
-            match = re.match(pattern, name_without_ext)
-            if match:
-                candidate = match.group(1).strip()
-                # 排除日期格式
-                if not re.match(r'^\d+$', candidate) and not re.match(r'^\d{8,}$', candidate):
-                    drug_name = candidate
-                    if len(match.groups()) > 1:
-                        report_type = match.group(2) + "报告"
+        for keyword, report_type_name in self.REPORT_TYPE_KEYWORDS.items():
+            if keyword in name_without_ext:
+                report_type = report_type_name
                 break
         
-        # 如果没匹配到，用整个文件名
-        if not drug_name:
+        # 尝试提取药品名（在报告类型之前的内容）
+        drug_name = name_without_ext
+        
+        # 移除常见前缀
+        prefixes_to_remove = [
+            r'^\d+[\.\-_]',  # 数字前缀 如 2.
+            r'^附件\d+[\：:]',  # 附件前缀
+        ]
+        for prefix in prefixes_to_remove:
+            drug_name = re.sub(prefix, '', drug_name)
+        
+        # 尝试在报告类型之前截取
+        for keyword in self.REPORT_TYPE_KEYWORDS.keys():
+            pattern = f'^(.+?){keyword}'
+            match = re.match(pattern, name_without_ext)
+            if match:
+                drug_name = match.group(1).strip()
+                # 清理末尾的连接词
+                drug_name = re.sub(r'[-_]+$', '', drug_name)
+                break
+        
+        # 排除纯数字
+        if re.match(r'^\d+$', drug_name):
             drug_name = name_without_ext
         
         return {
@@ -286,9 +315,9 @@ class ReportAnalyzer:
         }
     
 
-    
     def call_llm_analyze(self, text_content: str, report_info: Dict) -> Dict:
-        """调用LLM进行分析"""
+        """调用LLM进行分析 - 使用OpenClaw Gateway API"""
+        
         # 构建分析Prompt
         prompt = f"""请分析以下药品研究报告，输出结构化的分析结果。
 
@@ -298,100 +327,60 @@ class ReportAnalyzer:
 - 适应症: {report_info.get('indication', '未知')}
 
 ## 报告内容
-{text_content[:15000]}  # 限制长度
+{text_content[:12000]}
 
 ## 输出要求
-
-请按以下JSON格式输出分析结果：
-
-```json
+请直接输出JSON格式，不要其他内容：
 {{
-  "report_meta": {{
-    "drug_name": "药品名称",
-    "report_type": "报告类型",
-    "indication": "适应症",
-    "applicant": "申请人/企业",
-    "report_date": "报告日期",
-    "source": "报告来源"
-  }},
-  "data_points": [
-    {{
-      "data_id": "DATA_001",
-      "title": "数据点标题",
-      "original_content": "原始内容",
-      "data_type": "数值型/描述性/表格型",
-      "source_location": "第X页/表X",
-      "table_source": "如来源于表格"
-    }}
-  ],
-  "conclusions": [
-    {{
-      "conc_id": "CONC_001",
-      "title": "结论标题",
-      "original_conclusion": "原报告结论",
-      "llm_analysis": "LLM分析",
-      "support_level": "强支持/弱支持/不支持/证据不足",
-      "related_data": ["DATA_001"]
-    }}
-  ],
-  "issues": [
-    {{
-      "issue_id": "ISSUE_001",
-      "title": "问题标题",
-      "severity": "一般/提示/严重",
-      "issue_type": "证据不足/合规性/缺失信息",
-      "description": "问题描述",
-      "related_data": ["DATA_001"],
-      "suggestion": "建议"
-    }}
-  ],
-  "summary": "简要汇总（200字以内）"
-}}
-```
-
-请直接从JSON开始输出，不要其他内容。"""
+  "report_meta": {{"drug_name": "", "report_type": "", "indication": "", "applicant": "", "report_date": "", "source": ""}},
+  "data_points": [{{"data_id": "DATA_001", "title": "", "original_content": "", "data_type": "", "source_location": ""}}],
+  "conclusions": [{{"conc_id": "CONC_001", "title": "", "original_conclusion": "", "llm_analysis": "", "support_level": "强支持/弱支持/不支持/证据不足", "related_data": []}}],
+  "issues": [{{"issue_id": "ISSUE_001", "title": "", "severity": "一般/提示/严重", "issue_type": "", "description": "", "suggestion": ""}}],
+  "summary": ""
+}}"""
         
-        # 调用LLM (通过系统命令或API)
-        # 这里使用openclaw的LLM调用方式
+        # 通过OpenClaw Gateway API调用LLM
         try:
-            import subprocess
-            result = subprocess.run(
-                ['python3', '-c', f'''
-import json
-import sys
-# 模拟LLM调用，实际需要接入真实LLM
-result = {{
-    "report_meta": {{
-        "drug_name": "{report_info.get('drug_name', '未知')}",
-        "report_type": "{report_info.get('report_type', '未知')}",
-        "indication": "{report_info.get('indication', '未知')}",
-        "applicant": "待提取",
-        "report_date": "{datetime.now().strftime('%Y%m%d')}",
-        "source": "待填写"
-    }},
-    "data_points": [],
-    "conclusions": [],
-    "issues": [],
-    "summary": "请在分析报告中补充完整信息"
-}}
-print(json.dumps(result, ensure_ascii=False))
-'''],
-                capture_output=True,
-                text=True,
-                timeout=30
+            import requests
+            import re
+            import json
+            
+            gateway_url = os.environ.get('OPENCLAW_GATEWAY_URL', 'http://localhost:18789')
+            
+            # 调用chat接口
+            response = requests.post(
+                f"{gateway_url}/api/chat",
+                json={
+                    "message": prompt,
+                    "model": "minimax-portal/MiniMax-M2.5"
+                },
+                timeout=180
             )
-            if result.returncode == 0:
-                return json.loads(result.stdout)
+            
+            if response.status_code == 200:
+                result = response.json()
+                # 尝试解析JSON响应
+                content = result.get('content', '') or result.get('message', '')
+                json_match = re.search(r'\{[\s\S]*\}', content)
+                if json_match:
+                    return json.loads(json_match.group())
         except Exception as e:
-            print(f"LLM调用失败: {e}")
+            print(f"    ⚠️ LLM API调用失败: {e}")
         
         # 返回默认结构
         return {
-            "report_meta": report_info,
+            "report_meta": {
+                "drug_name": report_info.get('drug_name', '未知'),
+                "report_type": report_info.get('report_type', '未知'),
+                "indication": report_info.get('indication', '未知'),
+                "applicant": "待提取",
+                "report_date": datetime.now().strftime('%Y%m%d'),
+                "source": "待填写"
+            },
             "data_points": [],
             "conclusions": [],
             "issues": [],
-            "summary": "分析失败"
+            "summary": "请在分析报告中补充完整信息"
         }
     
     def create_analysis_markdown(self, analysis_result: Dict, report_info: Dict) -> Tuple[str, str, str]:
@@ -608,7 +597,7 @@ print(json.dumps(result, ensure_ascii=False))
         }
         
         # 2. 生成报告ID
-        report_id = self.generate_report_id(report_info['drug_name'], report_info['report_type'])
+        report_id = self.generate_report_id(report_info['drug_name'], report_info['report_type'], file_path)
         
         # 3. 创建输出目录
         # 药品报告分析库
