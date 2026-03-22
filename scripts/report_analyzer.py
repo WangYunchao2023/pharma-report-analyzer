@@ -223,48 +223,70 @@ class ReportAnalyzer:
     # ─────────────────────────────────────────────────────────────
     # OCR 集成
     # ─────────────────────────────────────────────────────────────
+    OCR_SKILL_PATH = Path.home() / ".openclaw" / "skills" / "ocr" / "scripts"
+
     def run_ocr_on_pages(self, file_path: str, page_nums: List[int]) -> Dict[int, str]:
         """
-        对指定页码列表运行 OCR。
+        对指定页码列表运行 OCR（调用 PaddleOCR）。
         返回 {页码: OCR文本} 的字典。
-        如 OCR 失败或不可用，返回错误标记。
         """
         if not page_nums:
             return {}
 
         print(f"  🔍 检测到 {len(page_nums)} 页需要 OCR（页码: {page_nums[:5]}{'...' if len(page_nums) > 5 else ''}）")
-        print(f"  ⏳ 正在调用 OCR skill...")
+        print(f"  ⏳ 正在调用 OCR（PaddleOCR）...")
 
-        # 尝试调用 ocr skill
-        ocr_cmd = [
-            sys.executable,
-            "-c",
-            f"""
-import sys
-sys.path.insert(0, '{Path(__file__).parent}')
-try:
-    from ocr_skill_wrapper import recognize
-    result = recognize('{file_path}', pages={page_nums})
-    print(result)
-except ImportError:
-    # ocr skill 不存在，尝试直接调用
-    print('[OCR_SKILL_NOT_FOUND]')
-"""
-        ]
+        # 构造页码范围字符串
+        page_str = ",".join(str(p) for p in page_nums)
+        tmp_output = f"/tmp/_ocr_out_{Path(file_path).stem}_{datetime.now().strftime('%H%M%S')}.txt"
+
+        ocr_script = self.OCR_SKILL_PATH / "pdf_ocr.py"
+        if not ocr_script.exists():
+            print(f"  ⚠️ OCR skill 不存在（{ocr_script}），跳过 OCR")
+            return {pg: f"[OCR待处理-页{pg}]" for pg in page_nums}
+
         try:
-            result = subprocess.run(ocr_cmd, capture_output=True, text=True, timeout=120)
-            if result.returncode == 0 and '[OCR_SKILL_NOT_FOUND]' not in result.stdout:
-                ocr_texts = {}
-                for line in result.stdout.strip().split('\n'):
-                    if ':' in line:
-                        pg, txt = line.split(':', 1)
-                        ocr_texts[int(pg.strip())] = txt.strip()
-                print(f"  ✅ OCR 完成，获取 {len(ocr_texts)} 页文本")
-                return ocr_texts
-        except Exception as e:
-            pass
+            result = subprocess.run(
+                [sys.executable, str(ocr_script), file_path, "--pages", page_str, "-o", tmp_output],
+                capture_output=True, text=True, timeout=300
+            )
+            if Path(tmp_output).exists():
+                text = Path(tmp_output).read_text(encoding='utf-8', errors='ignore')
+                # 按页拆分（假设每5页一个标记，可按实际调整）
+                # pdf_ocr.py 输出纯文本，按 "Page X" 或 "第X页" 分割
+                pages_text = {}
+                current_page = None
+                current_content = []
 
-        print(f"  ⚠️ OCR skill 不可用，请在分析完成后手动处理以下页面的文字识别：{page_nums}")
+                for line in text.split('\n'):
+                    # 匹配页码标记
+                    m = re.match(r'^(?:Page|第\\s*页)\\s*[：:]?\\s*(\\d+)', line.strip())
+                    if m:
+                        if current_page is not None and current_content:
+                            pages_text[current_page] = '\n'.join(current_content).strip()
+                        current_page = int(m.group(1))
+                        current_content = []
+                    elif current_page is not None:
+                        current_content.append(line)
+
+                if current_page is not None and current_content:
+                    pages_text[current_page] = '\n'.join(current_content).strip()
+
+                # 清理临时文件
+                Path(tmp_output).unlink(missing_ok=True)
+
+                # 只返回请求的页码
+                found = {pg: pages_text.get(pg, f"[OCR结果为空-页{pg}]") for pg in page_nums}
+                success_count = sum(1 for v in found.values() if v and not v.startswith("[OCR"))
+                print(f"  ✅ OCR 完成，成功 {success_count}/{len(page_nums)} 页")
+                return found
+            elif result.returncode != 0:
+                print(f"  ⚠️ OCR 失败（exit {result.returncode}）: {result.stderr[:200]}")
+        except subprocess.TimeoutExpired:
+            print(f"  ⚠️ OCR 超时（5分钟），跳过")
+        except Exception as e:
+            print(f"  ⚠️ OCR 异常: {e}")
+
         return {pg: f"[OCR待处理-页{pg}]" for pg in page_nums}
 
     # ─────────────────────────────────────────────────────────────
