@@ -290,8 +290,24 @@ class ReportAnalyzer:
         return {pg: f"[OCR待处理-页{pg}]" for pg in page_nums}
 
     # ─────────────────────────────────────────────────────────────
-    # 药品名称识别（三源优先级）
+    # 药品名称识别（三源优先级 + 别名归一化）
     # ─────────────────────────────────────────────────────────────
+
+    # 药品别名映射表（自动归一化）
+    DRUG_ALIAS_MAP = {
+        "丽珠参芪注射液": "参芪扶正注射液",
+        "丽珠参芪": "参芪扶正注射液",
+        "参芪扶正": "参芪扶正注射液",
+        "参芪扶正注射液": "参芪扶正注射液",
+        "丽珠医药参芪扶正": "参芪扶正注射液",
+    }
+
+    def normalize_drug_name(self, name: str) -> str:
+        """将药品别名归一化为标准名称"""
+        if not name or name == "未知":
+            return name
+        return self.DRUG_ALIAS_MAP.get(name.strip(), name.strip())
+
     REPORT_TYPE_KEYWORDS = {
         "药物经济学评价": "药物经济学报告",
         "统计报告": "统计报告",
@@ -314,23 +330,32 @@ class ReportAnalyzer:
         name = Path(filename).stem
         report_type = "未知"
 
+        # 第一步：识别报告类型
         for keyword, rt in self.REPORT_TYPE_KEYWORDS.items():
             if keyword in name:
                 report_type = rt
                 break
 
+        # 第二步：提取药品名称（直接找药品核心词干）
+        # 常见药品名后缀模式：按优先级匹配
+        drug_patterns = [
+            r'((?:丽珠)?参芪扶正注射液)',     # 参芪系列
+            r'([\u4e00-\u9fa5]{2,10}注射液)', # 通用注射液
+            r'([\u4e00-\u9fa5]{2,10}胶囊)',
+            r'([\u4e00-\u9fa5]{2,10}片)',
+            r'([\u4e00-\u9fa5]{2,10}颗粒)',
+        ]
         drug_name = name
-        prefixes_to_remove = [r'^\d+[\.\-_]', r'^附件\d+[\：:]']
-        for prefix in prefixes_to_remove:
-            drug_name = re.sub(prefix, '', drug_name)
-
-        for keyword in self.REPORT_TYPE_KEYWORDS.keys():
-            pattern = f'^(.+?){keyword}'
-            match = re.match(pattern, name)
+        for pattern in drug_patterns:
+            match = re.search(pattern, name)
             if match:
-                drug_name = match.group(1).strip()
-                drug_name = re.sub(r'[-_]+$', '', drug_name)
+                drug_name = match.group(1)
                 break
+
+        # 清理前缀（序号等）
+        drug_name = re.sub(r'^\d+[\.\-_]', '', drug_name)
+
+        return {"drug_name": drug_name.strip(), "report_type": report_type, "source": "文件名"}
 
         return {"drug_name": drug_name, "report_type": report_type, "source": "文件名"}
 
@@ -338,6 +363,7 @@ class ReportAnalyzer:
         """从文件内容提取药品名称（优先级2）"""
         sample = text_content[:5000]
         patterns = [
+            r'((?:丽珠)?参芪扶正注射液)',
             r'[\u4e00-\u9fa5]{2,10}(?:注射液|胶囊|片|颗粒|丸|口服液|凝胶|软膏|贴剂|乳膏)',
             r'(?:药品|药物|制剂|受试品)[\s:：]+([^\n]{2,20})',
             r'(?:商品名|通用名|药品名)[\s:：]+([^\n]{2,20})',
@@ -377,6 +403,8 @@ class ReportAnalyzer:
             path_res.get('drug_name') or
             "未知"
         )
+        # 别名归一化
+        final_drug = self.normalize_drug_name(final_drug)
         return {
             "drug_name": final_drug,
             "source": "综合识别",
@@ -405,6 +433,93 @@ class ReportAnalyzer:
 """
         md_path.write_text(header + text_content, encoding='utf-8')
         return md_path
+
+    # ─────────────────────────────────────────────────────────────
+    # JSON 模板生成
+    # ─────────────────────────────────────────────────────────────
+    def generate_json_template(self, report_id: str, report_info: Dict,
+                               info_lib_dir: str, analysis_dir: str,
+                               original_copy: Path, md_path: Path,
+                               file_info: Dict) -> str:
+        """生成结构化 JSON 模板（预填元数据，Main Agent 负责补充 data_points/conclusions/issues）"""
+        import uuid
+        drug_name = report_info['drug_name']
+        date_str = datetime.now().strftime('%Y%m%d')
+
+        template = {
+            "library_version": "2.0",
+            "schema_version": "2026.03.22",
+            "drug_info": {
+                "drug_id": f"DRUG_{hash(drug_name) % 1000:03d}",
+                "drug_name": drug_name,
+                "drug_code": "",
+                "generic_name": drug_name,
+                "brand_names": [drug_name.split("注射液")[0]] if "注射液" in drug_name else [],
+                "target": "",
+                "mechanism": "",
+                "drug_type": "中药注射剂" if "中药" in drug_name or "参芪" in drug_name else "",
+                "manufacturer": "",
+                "indications": [report_info.get('indication', '未知')],
+                "dosage_form": "注射液" if "注射" in drug_name else "",
+                "specifications": [],
+                "first_analysis_date": date_str,
+                "last_analysis_date": date_str,
+                "total_reports_count": 1
+            },
+            "report_meta": {
+                "report_id": report_id,
+                "report_type": report_info.get('report_type', '未知'),
+                "indication": report_info.get('indication', '未知'),
+                "version": "1.0",
+                "previous_version": None,
+                "analysis_date": date_str,
+                "report_date": report_info.get('report_date', date_str),
+                "source": report_info.get('source_file', ''),
+                "source_type": "",
+                "review_stage": "",
+                "original_filename": report_info.get('source_file', ''),
+                "file_path": str(original_copy),
+                "completeness": "待评估",
+                "confidence_level": "中",
+                "data_source_quality": file_info.get('type', '')
+            },
+            "retrieval_tags": {
+                "disease_areas": [],
+                "therapeutic_areas": [],
+                "study_phases": [],
+                "endpoints": [],
+                "keywords": [],
+                "regulatory_tags": [],
+                "custom_tags": []
+            },
+            "data_points": [],
+            "conclusions": [],
+            "issues": [],
+            "regulatory_references": [],
+            "relationships": {
+                "drug_to_reports": [report_id],
+                "linked_drugs": [],
+                "conflicts_with": []
+            },
+            "metadata": {
+                "created_by": "pharma-report-analyzer",
+                "created_date": date_str,
+                "last_modified": date_str,
+                "analysis_date": date_str,
+                "report_date": report_info.get('report_date', date_str),
+                "report_date_source": "文件名/正文",
+                "modification_history": [{"date": date_str, "action": "created", "details": "JSON模板由预处理器生成，Main Agent负责补充 data_points/conclusions/issues"}],
+                "data_status": "active",
+                "file_paths": {
+                    "original_report": str(original_copy),
+                    "analysis_report": str(Path(analysis_dir) / f"📋 数据结论分析表_{drug_name}_{report_info.get('report_type','未知')}_{report_info.get('indication','未知')}_{date_str}.md"),
+                    "summary": str(Path(analysis_dir) / f"📄 简要汇总_{drug_name}_{report_info.get('report_type','未知')}_{report_info.get('indication','未知')}_{date_str}.md"),
+                    "issue_list": str(Path(analysis_dir) / f"⚠️ 问题清单_{drug_name}_{report_info.get('report_type','未知')}_{report_info.get('indication','未知')}_{date_str}.md"),
+                    "json_output": str(Path(info_lib_dir) / f"report_{report_id}_v1.json")
+                }
+            }
+        }
+        return json.dumps(template, ensure_ascii=False, indent=2)
 
     # ─────────────────────────────────────────────────────────────
     # 单文件分析预处理
@@ -457,7 +572,7 @@ class ReportAnalyzer:
         # ── 3. 元数据识别 ──
         print("  🔍 识别元数据...")
         drug_result = self.resolve_drug_name(file_path, text_content, filename)
-        resolved_drug = drug_name or drug_result.get('drug_name', '未知')
+        resolved_drug = self.normalize_drug_name(drug_name) if drug_name else self.normalize_drug_name(drug_result.get('drug_name', '未知'))
 
         # 报告类型
         detected_type = drug_result.get('all_results', {}).get('文件名', {}).get('report_type', '未知')
@@ -505,6 +620,15 @@ class ReportAnalyzer:
         if ocr_pages:
             print(f"  📑 OCR 页: {ocr_pages}")
 
+        # ── 6. 生成结构化 JSON 模板（含元数据，供 Main Agent 填充 data_points/conclusions/issues）──
+        json_template = self.generate_json_template(report_id, report_info, info_lib_dir, analysis_dir, dest_file, md_path, file_info)
+        json_path_in_lib = Path(info_lib_dir) / f"report_{report_id}_v1.json"
+        json_path_in_analysis = Path(analysis_dir) / f"📊 结构化数据_{report_info['drug_name']}_{report_info['report_type']}_{report_info['indication']}_{date_str}.json"
+        for p in [json_path_in_lib, json_path_in_analysis]:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json_template, encoding='utf-8')
+        print(f"  📊 JSON 模板已生成: {json_path_in_lib.name}")
+
         return {
             "status": "ready_for_llm",
             "report_id": report_id,
@@ -516,6 +640,8 @@ class ReportAnalyzer:
             "md_path": str(md_path),
             "original_copy": str(dest_file),
             "ocr_pages": ocr_pages,
+            "json_path_in_lib": str(json_path_in_lib),
+            "json_path_in_analysis": str(json_path_in_analysis),
         }
 
     # ─────────────────────────────────────────────────────────────
